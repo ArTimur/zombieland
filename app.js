@@ -1,0 +1,447 @@
+(() => {
+  'use strict';
+  const CITY = { lat: 59.9398, lon: 30.3146 };
+  const HOUR_FIELDS = ['cloud_cover', 'cloud_cover_low', 'sunshine_duration', 'is_day'];
+  const state = { start: { ...CITY }, useLocation: false, points: [], horizon: 'today', radius: 100, cloud: 30, weatherLoaded: false, lastUpdated: null, best: null, runId: 0, refreshId: 0 };
+  const $ = id => document.getElementById(id);
+  const map = L.map('map', { zoomSnap: .25, zoomControl: false, preferCanvas: true }).setView([CITY.lat, CITY.lon], 7);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>',
+    maxZoom: 19
+  }).addTo(map);
+  const radiusLayer = L.circle([CITY.lat, CITY.lon], { radius: 100000, color: '#1686c4', weight: 2, dashArray: '7 8', fillColor: '#1686c4', fillOpacity: .055, interactive: false }).addTo(map);
+  const routeLayer = L.layerGroup().addTo(map), pointsLayer = L.layerGroup().addTo(map);
+  let startMarker = L.marker([CITY.lat, CITY.lon], { icon: icon('start-marker'), zIndexOffset: 800 }).addTo(map).bindPopup('Точка старта');
+  const excludedLayer = L.layerGroup();
+  const minimumOptions = [.5, 1, 1.5, 2, 3, 4];
+  state.minimum = 1;
+  const loading = $('loading-overlay');
+  function icon(className, diameter = 12) {
+    return L.divIcon({ className: 'forecast-pin', html: `<span class="${className}" style="--diameter:${diameter}px"></span>`, iconSize: [20, 20], iconAnchor: [10, 10] });
+  }
+  function setLoading(on, text) { $('loading-text').textContent = text || 'Загружаем погоду и маршруты…'; loading.classList.toggle('is-hidden', !on); }
+  function toast(message) { const el = $('toast'); el.textContent = message; el.classList.add('show'); clearTimeout(toast.timer); toast.timer = setTimeout(() => el.classList.remove('show'), 3200); }
+  function haversine(a, b) { const rad = n => n * Math.PI / 180, dLat = rad(b.lat - a.lat), dLon = rad(b.lon - a.lon), x = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLon / 2) ** 2; return 6371 * 2 * Math.atan2(Math.sqrt(x), Math.sqrt(1 - x)); }
+  state.points = PLACES.map(([name, lat, lon]) => ({ name, lat, lon }));
+  function localDateKey(date) { return new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Moscow', year: 'numeric', month: '2-digit', day: '2-digit' }).format(date); }
+  const HOUR = 3600000;
+  const parseMoscow = time => Date.parse(time + '+03:00');
+  function formatTime(date) { return new Intl.DateTimeFormat('ru-RU', { timeZone: 'Europe/Moscow', hour: '2-digit', minute: '2-digit', hour12: false }).format(date); }
+  function dayName(key) { const d = new Date(`${key}T12:00:00+03:00`); return new Intl.DateTimeFormat('ru-RU', { timeZone: 'Europe/Moscow', weekday: 'long', day: 'numeric', month: 'short' }).format(d); }
+  function weatherUrl() {
+    const lat = state.points.map(p => p.lat.toFixed(4)).join(','), lon = state.points.map(p => p.lon.toFixed(4)).join(',');
+    const params = new URLSearchParams({ latitude: lat, longitude: lon, daily: 'sunrise,sunset', hourly: HOUR_FIELDS.join(','), models: 'best_match', forecast_days: '7', timezone: 'Europe/Moscow' });
+    return `https://api.open-meteo.com/v1/forecast?${params.toString().replaceAll('%2C', ',')}`;
+  }
+  async function fetchWeather() {
+    const response = await fetch(weatherUrl(), { cache: 'no-store' });
+    if (!response.ok) throw new Error(`Open-Meteo вернул ${response.status}`);
+    const json = await response.json();
+    const rows = Array.isArray(json) ? json : [json];
+    if (rows.length !== state.points.length) throw new Error('Получен неполный прогноз для сетки точек');
+    state.points = rows.map(({ hourly: h, daily }, i) => {
+      const days = daily.time.map((date, j) => {
+        const rise = parseMoscow(daily.sunrise[j]);
+        const set = parseMoscow(daily.sunset[j]);
+        if (!(rise < set)) throw new Error('Нет данных о световом дне');
+        return { date, rise, set, hours: [] };
+      });
+      h.time.forEach((time, j) => {
+        const day = days.find(d => d.date === time.slice(0, 10));
+        const start = parseMoscow(time);
+        if (!day || start >= day.set || start + HOUR <= day.rise) return;
+        day.hours.push({
+          start: Math.max(start, day.rise), end: Math.min(start + HOUR, day.set),
+          low: h.cloud_cover_low[j], cloud: h.cloud_cover[j],
+          sunshine: h.sunshine_duration[j], day: h.is_day[j]
+        });
+      });
+      return { ...state.points[i], days };
+    });
+    state.weatherLoaded = true;
+  }
+  function selectedDates() {
+    const today = localDateKey(new Date());
+    const length = {today: 1, three: 3, week: 7}[state.horizon];
+    return state.points[0].days.map(d => d.date).filter(date => date >= today).slice(0, length);
+  }
+  function qualifies(hour) {
+    return hour.day === 1 && hour.low != null && hour.low <= state.cloud &&
+      ((hour.cloud != null && hour.cloud <= state.cloud + 15) || hour.sunshine >= 1800);
+  }
+  function duration(windows, from = 0) {
+    return windows.reduce((sum, w) => sum + Math.max(0, w.end - Math.max(w.start, from)), 0) / HOUR;
+  }
+  function forecast(day, now) {
+    const sunny = day.hours.filter(qualifies);
+    const windows = [];
+    for (const hour of sunny) {
+      if (hour.end <= now) continue;
+      const last = windows.at(-1);
+      if (last && last.end === hour.start) last.end = hour.end;
+      else windows.push({ start: Math.max(now, hour.start), end: hour.end });
+    }
+    return { ...day, windows };
+  }
+  function markerDiameter(hours) {
+    return Math.round(8 + 7 * Math.sqrt(hours));
+  }
+  function updateVisibility() {
+    const all = $('show-all').checked;
+    if (all) excludedLayer.addTo(map);
+    else excludedLayer.remove();
+    updateLegend();
+  }
+  function updateLegend() {
+    const legend = document.querySelector('.map-legend');
+    const bounds = map.getBounds();
+    const visible = new Set();
+    if (bounds.contains(startMarker.getLatLng())) visible.add('start');
+    for (const layer of [pointsLayer, excludedLayer]) {
+      if (!map.hasLayer(layer)) continue;
+      layer.eachLayer(marker => {
+        if (bounds.contains(marker.getLatLng())) visible.add(marker.forecastItem.sun.status);
+      });
+    }
+    for (const entry of legend.querySelectorAll('[data-key]')) {
+      entry.hidden = !visible.has(entry.dataset.key);
+    }
+    legend.querySelector('small').hidden = !['success','warning','late'].some(key => visible.has(key));
+    legend.hidden = !visible.size;
+  }
+  map.on('moveend resize', updateLegend);
+  function arrivalStatus(hours) {
+    return hours >= 1 ? 'success' : hours >= .1 ? 'warning' : 'late';
+  }
+  const tripLabels = {success: 'Успеваете', warning: 'Впритык', late: 'Не успеваете'};
+  function windowLabel(day) {
+    return day.windows.map(w => `${formatTime(w.start)}–${formatTime(w.end)}`).join(', ');
+  }
+  function daylight(day) {
+    return `Восход ${formatTime(day.rise)} · Закат ${formatTime(day.set)} МСК`;
+  }
+  function formulaRoute(point) { const straight = haversine(state.start, point); return { distance: straight * 1.25, hours: straight * 1.25 / 65 + .25, method: 'formula' }; }
+  const roads = new Map();
+  const routeKey = p => `${state.start.lon},${state.start.lat};${p.lon},${p.lat}`;
+  const driveUrl = p => `https://yandex.ru/maps/?rtext=${state.start.lat},${state.start.lon}~${p.lat},${p.lon}&rtt=auto`;
+  let nextRequest = 0;
+  function routeButton(point) {
+    const maps = driveUrl(point);
+    const mobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    const webLink = `href="${maps}" target="_blank" rel="noopener noreferrer"`;
+    if (!mobile) return `<a class="button button-drive popup-drive" ${webLink}>Маршрут в Яндекс Картах ↗</a>`;
+    const params = new URLSearchParams({
+      lat_from: state.start.lat, lon_from: state.start.lon,
+      lat_to: point.lat, lon_to: point.lon
+    });
+    return `<a class="button button-drive popup-drive" href="yandexnavi://build_route_on_map?${params}">Маршрут в Яндекс Навигаторе ↗</a>
+      <a class="maps-fallback" ${webLink}>Открыть в браузере</a>`;
+  }
+  async function osrm(url, stillNeeded) {
+    while (Date.now() < nextRequest) {
+      await new Promise(resolve => setTimeout(resolve, nextRequest - Date.now()));
+    }
+    if (!stillNeeded()) return null;
+    nextRequest = Date.now() + 1050;
+    const response = await fetch(url, { signal: AbortSignal.timeout(4000) });
+    if (!response.ok) throw new Error('OSRM unavailable');
+    return response.json();
+  }
+  async function routeTop(points, runId) {
+    const top = [...points].sort((a, b) => haversine(state.start, a) - haversine(state.start, b))
+      .slice(0, 12).filter(p => !roads.get(routeKey(p))?.route);
+    if (!top.length) return [];
+    const coords = [`${state.start.lon},${state.start.lat}`, ...top.map(p => `${p.lon},${p.lat}`)].join(';');
+    try {
+      const url = `https://router.project-osrm.org/table/v1/driving/${coords}?sources=0&annotations=duration,distance`;
+      const data = await osrm(url, () => runId === state.runId);
+      if (!data) return [];
+      if (data.code !== 'Ok') throw new Error('OSRM routing error');
+      return top.map((p, i) => ({ point: p, route: Number.isFinite(data.durations?.[0]?.[i + 1]) ? { distance: data.distances[0][i + 1] / 1000, hours: data.durations[0][i + 1] * 1.15 / 3600, method: 'osrm' } : formulaRoute(p) }));
+    } catch (error) {
+      if (runId === state.runId) console.info('OSRM недоступен, использован расчет по формуле.', error.message);
+      return top.map(point => ({ point, route: formulaRoute(point) }));
+    }
+  }
+  async function recalculate(showSpinner = true) {
+    if (!state.weatherLoaded) return;
+    const runId = ++state.runId;
+    if (showSpinner) setLoading(true, 'Пересчитываем солнечные окна…');
+    try {
+      const dates = selectedDates(), inside = state.points.filter(p => haversine(CITY, p) <= state.radius);
+      const now = Date.now();
+      const scored = inside.map(point => ({
+        point, days: point.days.filter(d => dates.includes(d.date) && d.set > now)
+          .map(d => forecast(d, now)).filter(d => duration(d.windows) >= state.minimum)
+      }));
+      const sunny = scored.filter(item => item.days.length).map(item => item.point);
+      const routed = await routeTop(sunny, runId);
+      if (runId !== state.runId) return;
+      for (const {point, route} of routed) {
+        if (route.method !== 'osrm') continue;
+        const key = routeKey(point);
+        const entry = roads.get(key) || {};
+        entry.route = route;
+        roads.set(key, entry);
+      }
+      for (const item of scored) {
+        item.sun = { status: 'cloudy' };
+        if (!item.days.length) continue;
+        item.route = roads.get(routeKey(item.point))?.route || formulaRoute(item.point);
+        evaluateTrip(item);
+      }
+      let candidates = scored.filter(x => ['success', 'warning'].includes(x.sun.status));
+      if (candidates.length) {
+        const earliest = candidates.map(x => x.sun.date).sort()[0];
+        candidates = candidates.filter(x => x.sun.date === earliest);
+        if (candidates.some(x => x.sun.status === 'success')) {
+          candidates = candidates.filter(x => x.sun.status === 'success');
+        }
+      }
+      candidates.sort((a, b) => a.route.hours - b.route.hours);
+      state.best = candidates[0] || null;
+      drawMap(scored);
+      $('point-count').textContent = inside.length;
+      $('grid-count').textContent = `Солнце по прогнозу · ${pointsLayer.getLayers().length} из ${inside.length}`;
+      if (!state.best) renderEmpty(sunny.length > 0);
+    } catch (error) { console.error(error); toast('Не удалось пересчитать прогноз. Попробуйте обновить данные.'); }
+    finally { if (runId === state.runId) setLoading(false); }
+  }
+  function renderEmpty(tooLate) {
+    document.querySelector('.result-main').hidden = true;
+    const status = $('result-status');
+    status.className = 'result-status status-cloudy';
+    status.lastElementChild.textContent = tooLate
+      ? `Солнце есть, но по расчёту времени в пути вы не успеваете. Точки отмечены красным.`
+      : `В радиусе ${state.radius} км нет мест с солнцем от ${formatDuration(state.minimum)} за день.`;
+  }
+  function evaluateTrip(item) {
+    const arrival = Date.now() + item.route.hours * HOUR;
+    for (const day of item.days) {
+      const afterArrival = duration(day.windows, arrival);
+      const status = arrivalStatus(afterArrival);
+      item.sun = { ...day, afterArrival, status };
+      if (status !== 'late') break;
+    }
+  }
+  function pointPopup(item) {
+    const now = Date.now();
+    const dates = selectedDates();
+    const rows = item.point.days.filter(day => day.set > now && dates.includes(day.date))
+      .map(day => forecast(day, now)).filter(day => day.windows.length)
+      .map(day => {
+        const after = item.route && duration(day.windows, now + item.route.hours * HOUR);
+        return `<div class="popup-row">${dayName(day.date)} · <b>${windowLabel(day)}</b>
+          <div>Солнце за день · ${formatDuration(duration(day.windows))}</div>
+          ${item.route ? `<div>${tripLabels[arrivalStatus(after)]} · после приезда ${formatDuration(after)}</div>` : ''}
+          <div class="popup-day">${daylight(day)}</div></div>`;
+      }).join('');
+    const trip = item.route ? `<div class="popup-day">${item.route.method === 'formula' ? 'Примерно ' : ''}${Math.round(item.route.distance)} км · ${formatDuration(item.route.hours)}</div>
+      ${routeButton(item.point)}` : '';
+    return `<div class="point-popup"><strong>${item.point.name}</strong>${trip}
+      <div class="popup-days">${rows || 'В выбранный период солнечных окон нет'}</div></div>`;
+  }
+  function drawMap(scored) {
+    state.active = null;
+    clearTimeout(state.roadTimer);
+    pointsLayer.clearLayers();
+    excludedLayer.clearLayers();
+    routeLayer.clearLayers();
+    radiusLayer.setRadius(state.radius * 1000);
+    for (const item of scored) {
+      const excluded = item.sun.status === 'cloudy';
+      const size = excluded ? 8 : markerDiameter(duration(item.sun.windows));
+      const marker = L.marker([item.point.lat, item.point.lon], {
+        icon: icon(`sun-marker ${item.sun.status}${item === state.best ? ' best' : ''}`, size),
+        title: item.point.name, keyboard: true, zIndexOffset: excluded ? -1000 : 0
+      }).bindPopup(() => pointPopup(item), {maxHeight: 225});
+      if (!excluded) {
+        marker.on('popupopen', () => showRoute(item));
+        marker.on('popupclose', () => {
+          if (state.active === item) showRoute(state.best);
+        });
+      }
+      marker.addTo(excluded ? excludedLayer : pointsLayer);
+      item.marker = marker;
+      marker.forecastItem = item;
+    }
+    updateVisibility();
+    showRoute(state.best);
+    showRadius();
+  }
+  function showRoute(item) {
+    if (item && state.active === item) return;
+    clearTimeout(state.roadTimer);
+    const previous = state.active;
+    if (previous) {
+      previous.marker.unbindTooltip().setZIndexOffset(0);
+      previous.marker.getElement()?.firstElementChild.classList.remove('best');
+    }
+    state.active = item;
+    routeLayer.clearLayers();
+    if (!item) {
+      if (previous) renderEmpty(true);
+      return;
+    }
+    item.marker.setZIndexOffset(1000);
+    item.marker.getElement()?.firstElementChild.classList.add('best');
+    if (item === state.best) {
+      item.marker.bindTooltip(item.point.name, { permanent: true, direction: 'top', offset: [0,-18], className: 'best-label' });
+    }
+    renderResult(item);
+    const key = routeKey(item.point);
+    const cached = roads.get(key);
+    const direct = [[state.start.lat, state.start.lon], [item.point.lat, item.point.lon]];
+    const line = L.polyline(cached?.path || direct, {
+      color: '#da7200', weight: 4, dashArray: cached?.path ? null : '6 6', interactive: false
+    }).addTo(routeLayer);
+    if (!cached?.path) state.roadTimer = setTimeout(() => drawRoad(item, line, key), 350);
+  }
+  async function drawRoad(item, line, key) {
+    const entry = roads.get(key) || {};
+    roads.set(key, entry);
+    if (entry.retryAt > Date.now()) return;
+    entry.pending ??= osrm(`https://router.project-osrm.org/route/v1/driving/${key}?overview=simplified&geometries=geojson`,
+      () => state.active && routeKey(state.active.point) === key && roads.get(key) === entry)
+      .then(data => {
+        if (!data) return;
+        const road = data.routes[0];
+        entry.path = road.geometry.coordinates.map(([lon,lat]) => [lat,lon]);
+        entry.route = {method: 'osrm', distance: road.distance / 1000, hours: road.duration * 1.15 / 3600};
+      }).catch(() => { entry.retryAt = Date.now() + 60000; })
+      .finally(() => { delete entry.pending; });
+    await entry.pending;
+    if (state.active !== item || !routeLayer.hasLayer(line) || !entry.path) return;
+    line.setLatLngs(entry.path).setStyle({dashArray: null});
+    item.route = entry.route;
+    evaluateTrip(item);
+    const dot = item.marker.getElement().firstElementChild;
+    dot.classList.remove('success','warning','late');
+    dot.classList.add(item.sun.status);
+    dot.style.setProperty('--diameter', markerDiameter(duration(item.sun.windows)) + 'px');
+    updateLegend();
+    renderResult(item);
+    if (item.marker.isPopupOpen()) item.marker.setPopupContent(() => pointPopup(item));
+  }
+  function showRadius() {
+    const bounds = radiusLayer.getBounds().extend([state.start.lat,state.start.lon]);
+    const bottom = 44;
+    map.fitBounds(bounds, { paddingTopLeft: [24,48], paddingBottomRight: [24,bottom], animate: false });
+  }
+  function formatDuration(hours) { const minutes = Math.round(hours * 60), h = Math.floor(minutes / 60), m = minutes % 60; return h ? `${h} ч${m ? ` ${m} мин` : ''}` : `${m} мин`; }
+  function renderResult(best) {
+    const { sun, point, route } = best;
+    const name = point.name;
+    document.querySelector('.result-main').hidden = false;
+
+    document.querySelector('.destination-block .eyebrow').textContent = best === state.best ? 'Лучшая точка' : 'Выбранная точка';
+    $('result-place').textContent = name;
+    $('result-date').textContent = state.horizon === 'today' ? 'Сегодня' : dayName(sun.date);
+    $('result-trip').textContent = formatDuration(route.hours);
+    $('trip-distance').textContent = `${route.method === 'formula' ? '≈ ' : ''}${Math.round(route.distance)} км`;
+    const note = $('routing-note');
+    note.classList.toggle('formula', route.method === 'formula');
+    note.textContent = route.method === 'osrm' ? 'По дорогам · OSRM' : 'Оценка по формуле';
+    $('result-sun').textContent = windowLabel(sun).replaceAll(', ', '\n');
+    $('result-daylight').textContent = `↑ ${formatTime(sun.rise)}  ↓ ${formatTime(sun.set)} МСК`;
+    $('result-daylight').title = daylight(sun);
+    $('result-daylight').setAttribute('aria-label', daylight(sun));
+    $('result-after').textContent = `Всего ${formatDuration(duration(sun.windows))}`;
+    const status = $('result-status'), label = status.querySelector('span:last-child');
+    status.className = `result-status status-${sun.status}`;
+    label.textContent = `Если выехать сейчас, застанете ${formatDuration(sun.afterArrival)} солнца`;
+
+  }
+  async function updateLocation() {
+    if (state.useLocation) {
+      state.start = { ...CITY };
+      state.useLocation = false;
+      applyStart();
+      return;
+    }
+    $('locate-button').disabled = true;
+    $('start-source').textContent = 'Ищем вас…';
+    try {
+      const pos = await new Promise((resolve, reject) => {
+        const timer = setTimeout(reject, 10000);
+        navigator.geolocation.getCurrentPosition(
+          position => { clearTimeout(timer); resolve(position); },
+          error => { clearTimeout(timer); reject(error); },
+          { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 }
+        );
+      });
+      state.start = { lat: pos.coords.latitude, lon: pos.coords.longitude };
+      state.useLocation = true;
+    } catch {
+      toast('Геопозиция недоступна. Старт из центра СПб.');
+    } finally {
+      $('locate-button').disabled = false;
+    }
+    applyStart();
+  }
+  function applyStart() {
+    const button = $('locate-button');
+    const label = state.useLocation ? 'Старт от вас' : 'Старт из центра СПб';
+    button.title = state.useLocation ? 'Вернуть старт в центр СПб' : 'Начать маршрут от моего местоположения';
+    button.setAttribute('aria-label', button.title);
+    button.setAttribute('aria-pressed', String(state.useLocation));
+    $('start-source').textContent = label;
+    startMarker.setLatLng([state.start.lat, state.start.lon]).setPopupContent(label);
+    if (state.weatherLoaded) recalculate(true);
+  }
+  async function refresh() {
+    const refreshId = ++state.refreshId; ++state.runId; setLoading(true, 'Загружаем погоду и маршруты…'); $('refresh-button').disabled = true;
+    try {
+      await fetchWeather(); if (refreshId !== state.refreshId) return;
+      roads.clear(); state.lastUpdated = new Date(); $('updated-at').textContent = `Обновлено в ${formatTime(state.lastUpdated)}`;
+      await recalculate(false);
+    } catch (error) { console.error(error); if (!state.weatherLoaded) $('updated-at').textContent = 'Ошибка загрузки'; toast('Не удалось загрузить прогноз. Проверьте соединение и попробуйте снова.'); $('result-place').textContent = 'Прогноз временно недоступен'; }
+    finally { if (refreshId === state.refreshId) { setLoading(false); $('refresh-button').disabled = false; } }
+  }
+  function updateTime() {
+    if (!state.weatherLoaded || document.hidden || $('refresh-button').disabled) return;
+    if (localDateKey(state.lastUpdated) !== localDateKey(new Date())) return refresh();
+    const now = Date.now();
+    excludedLayer.eachLayer(marker => {
+      if (marker.isPopupOpen()) marker.setPopupContent(() => pointPopup(marker.forecastItem));
+    });
+    for (const marker of pointsLayer.getLayers()) {
+      const item = marker.forecastItem;
+      const day = forecast(item.sun, now);
+      const afterArrival = duration(day.windows, now + item.route.hours * HOUR);
+      if (duration(day.windows) < state.minimum || arrivalStatus(afterArrival) !== item.sun.status) return recalculate(false);
+      marker.getElement()?.firstElementChild.style.setProperty('--diameter', markerDiameter(duration(day.windows)) + 'px');
+      item.sun = { ...item.sun, windows: day.windows, afterArrival };
+      if (item === state.active) renderResult(item);
+      if (marker.isPopupOpen()) marker.setPopupContent(() => pointPopup(item));
+    }
+  }
+  setInterval(updateTime, 60000);
+  document.addEventListener('visibilitychange', updateTime);
+  $('refresh-button').addEventListener('click', refresh);
+  $('locate-button').addEventListener('click', updateLocation);
+  document.querySelectorAll('[data-horizon]').forEach(button => button.addEventListener('click', () => { document.querySelectorAll('[data-horizon]').forEach(b => b.classList.remove('is-active')); button.classList.add('is-active'); state.horizon = button.dataset.horizon; recalculate(true); }));
+  $('radius-range').addEventListener('input', event => { state.radius = Number(event.target.value); $('radius-value').textContent = `${state.radius} км`; });
+  $('radius-range').addEventListener('change', () => recalculate(true));
+  $('cloud-range').addEventListener('input', event => { state.cloud = Number(event.target.value); $('cloud-value').textContent = `${state.cloud}%`; });
+  $('cloud-range').addEventListener('change', () => recalculate(true));
+  $('show-all').addEventListener('change', updateVisibility);
+  $('minimum').addEventListener('input', event => {
+    state.minimum = minimumOptions[event.target.value];
+    const label = formatDuration(state.minimum);
+    $('minimum-value').textContent = label;
+    event.target.setAttribute('aria-valuetext', label);
+  });
+  $('minimum').addEventListener('change', () => recalculate(true));
+  $('zoom-in').addEventListener('click', () => map.zoomIn()); $('zoom-out').addEventListener('click', () => map.zoomOut());
+  $('map-home').addEventListener('click', showRadius);
+  $('grid-count').textContent = `${state.points.length} точек в сетке`;
+  map.setView([CITY.lat, CITY.lon], 7);
+  $('catalog-total').textContent = state.points.length;
+  $('help-open').addEventListener('click', () => {
+    $('help').showModal();
+    $('help').scrollTop = 0;
+  });
+  refresh();
+})();

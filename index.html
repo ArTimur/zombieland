@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f6f7fa">
+  <link rel="icon" type="image/png" href="mascot.png">
+  <title>Зомбиленд — Санкт-Петербург</title>
+  <link rel="preconnect" href="https://unpkg.com">
+  <link rel="preconnect" href="https://api.open-meteo.com">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <link rel="stylesheet" href="style.css?v=4">
+</head>
+<body>
+  <main class="app-shell">
+    <header class="topbar">
+      <a class="brand" href="#" aria-label="Зомбиленд">
+        <img class="mascot" src="mascot.png" width="62" height="62" alt="">
+        <span><strong>Зомбиленд</strong><small>Найди солнце рядом с Питером</small></span>
+      </a>
+      <button id="help-open" class="button button-quiet" type="button" aria-haspopup="dialog" aria-controls="help" aria-label="Справка" title="Справка">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="9.25"/><circle cx="12" cy="8" r="1.15" fill="currentColor" stroke="none"/><path d="M11 11.5h1V16m-1.5 0h3"/>
+        </svg>
+      </button>
+    </header>
+
+    <section class="controls" aria-label="Настройки поиска">
+      <div class="control-group horizon-control">
+        <span class="control-label">Горизонт прогноза</span>
+        <div class="segmented" role="group" aria-label="Горизонт прогноза">
+          <button type="button" class="segment is-active" data-horizon="today">Сегодня</button>
+          <button type="button" class="segment" data-horizon="three">3 дня</button>
+          <button type="button" class="segment" data-horizon="week">Неделя</button>
+        </div>
+      </div>
+      <label class="control-group range-control" for="radius-range">
+        <span class="control-label">Радиус от центра СПб <output id="radius-value">100 км</output></span>
+        <input id="radius-range" type="range" min="50" max="300" step="25" value="100">
+        <span class="range-ends"><span>50 км</span><span>300 км</span></span>
+      </label>
+      <label class="control-group range-control" for="cloud-range">
+        <span class="control-label">Порог низкой облачности <output id="cloud-value">30%</output></span>
+        <input id="cloud-range" type="range" min="10" max="60" step="5" value="30">
+        <span class="range-ends"><span>10%</span><span>60%</span></span>
+      </label>
+      <label class="control-group range-control" for="minimum">
+        <span class="control-label">Минимум солнца за день <output id="minimum-value">1 ч</output></span>
+        <input id="minimum" type="range" min="0" max="5" step="1" value="1" aria-valuetext="1 ч">
+        <span class="range-ends"><span>30 мин</span><span>4 ч</span></span>
+      </label>
+    </section>
+    <div class="summary-bar">
+      <label class="show-all"><input type="checkbox" role="switch" id="show-all">Все точки <span id="point-count"></span></label>
+      <div class="refresh-group">
+        <span id="updated-at" class="updated-at">Загрузка прогноза…</span>
+        <button id="refresh-button" type="button" title="Обновить прогноз и маршруты" aria-label="Обновить прогноз и маршруты">↻</button>
+      </div>
+    </div>
+
+    <section class="result-card" id="result-card" aria-live="polite">
+      <div class="result-status status-loading" id="result-status"><span class="status-dot"></span><span>Ищем солнечное окно</span></div>
+      <div class="result-main">
+        <div class="destination-block">
+          <span class="eyebrow">Лучшая точка</span>
+          <h1 id="result-place">Загружаем прогноз…</h1>
+          <p id="result-date" class="result-date"></p>
+        </div>
+        <div class="result-stat sun-stat">
+          <span class="eyebrow"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>Окно солнца</span>
+          <strong id="result-sun">—</strong>
+          <span id="result-daylight" class="result-after"></span>
+          <span id="result-after" class="result-after"></span>
+        </div>
+        <div class="result-stat">
+          <span class="eyebrow"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 16v-5l3-6h12l3 6v5H3Zm0-6h18M6 13h2m8 0h2M5 16v3m14-3v3"/></svg>В пути</span>
+          <strong id="result-trip">—</strong>
+          <span id="trip-distance" class="result-after"></span>
+          <span id="routing-note" class="routing-note"></span>
+        </div>
+      </div>
+    </section>
+
+    <section class="map-wrap" aria-label="Карта солнечных точек">
+      <div id="map"></div>
+      <div id="loading-overlay" class="loading-overlay"><span class="spinner"></span><span id="loading-text">Загружаем погоду и маршруты…</span></div>
+      <div class="map-start">
+        <button id="locate-button" type="button" title="Начать маршрут от моего местоположения" aria-label="Начать маршрут от моего местоположения" aria-pressed="false">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 11 21 3l-8 18-2-8Z" stroke-linejoin="round"/></svg>
+        </button>
+        <span id="start-source" role="status">Старт из центра СПб</span>
+      </div>
+      <div class="map-tools" aria-label="Управление картой">
+        <button id="zoom-in" type="button" aria-label="Приблизить">+</button>
+        <button id="zoom-out" type="button" aria-label="Отдалить">−</button>
+        <button id="map-home" type="button" aria-label="Показать весь радиус">◎</button>
+      </div>
+    </section>
+    <aside class="map-legend" aria-label="Обозначения на карте" hidden>
+      <span data-key="start"><i class="legend-dot blue"></i>Старт</span>
+      <span data-key="success"><i class="legend-dot orange"></i>После приезда от 1 ч солнца</span>
+      <span data-key="warning"><i class="legend-dot yellow"></i>После приезда от 6 мин до часа</span>
+      <span data-key="late"><i class="legend-dot red"></i>После приезда меньше 6 мин солнца</span>
+      <span data-key="cloudy"><i class="legend-dot gray"></i>Не проходят фильтры</span>
+      <small>Чем крупнее точка, тем больше солнца обещает прогноз за день.</small>
+    </aside>
+    <footer class="footer"><span>Прогноз: Open-Meteo</span><span>Данные © OpenStreetMap · <a href="https://www.geonames.org/">GeoNames</a> (<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>)</span><span id="grid-count">Сетка точек загружается</span></footer>
+    <div id="toast" class="toast" role="status"></div>
+  </main>
+  <dialog id="help" aria-labelledby="help-title">
+    <form method="dialog"><h2 id="help-title">Как искать солнце</h2><button aria-label="Закрыть справку" autofocus>×</button></form>
+    <div class="help-body">
+      <section>
+        <h3>Где ищем</h3>
+        <p><strong>Радиус всегда отсчитывается от центра Санкт-Петербурга.</strong> Прогноз есть для <span id="catalog-total"></span> населённых пунктов в пределах 300 км по прямой. Ползунок выбирает места из этого списка. По дороге расстояние может быть больше.</p>
+        <p>Например, если вы в Гатчине и включите геолокацию, маршрут начнётся в Гатчине. Круг останется вокруг Петербурга. Новые точки вокруг вас не добавятся.</p>
+      </section>
+      <h3>Как настроить поиск</h3>
+      <p>Выберите сегодня, три дня или неделю. Время указано по Москве. Прошедшие интервалы исключаются. Чем ниже порог низкой облачности, тем строже отбор.</p>
+      <p>«Минимум солнца за день» складывает солнечные интервалы одного дня в пределах восхода и заката. Время в пути на этот фильтр не влияет.</p>
+      <h3>Как читать карту</h3>
+      <p>Включите «Все точки», чтобы увидеть и те места в радиусе, которые не прошли отбор. Они отмечены серым. Чем крупнее цветная точка, тем больше солнца в прогнозе.</p>
+      <p>Цвет показывает, сколько солнца вы застанете при выезде сейчас. Оранжевый — час и больше, жёлтый — от 6 минут до часа, красный — меньше 6 минут.</p>
+      <h3>Как выбрать маршрут</h3>
+      <p>Синяя точка — старт. Нажмите стрелку в левом верхнем углу карты и разрешите доступ к геопозиции, чтобы считать дорогу от вас. Нажмите ещё раз, чтобы вернуть старт в центр СПб.</p>
+      <p>Нажмите цветную точку, чтобы увидеть прогноз, время в пути и кнопку маршрута в Яндексе. Закройте карточку, чтобы вернуться к рекомендации. Если дорожный расчёт недоступен, приложение покажет примерное время.</p>
+      <h3>Когда обновлять данные</h3>
+      <p>Если страница давно открыта, нажмите ↻ рядом со временем обновления. Приложение загрузит свежий прогноз и пересчитает маршруты. При изменении фильтров нажимать ↻ не нужно.</p>
+    </div>
+  </dialog>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="places.js"></script>
+  <script src="app.js?v=3"></script>
+</body>
+</html>
