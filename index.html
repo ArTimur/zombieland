@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://unpkg.com">
   <link rel="preconnect" href="https://api.open-meteo.com">
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-  <link rel="stylesheet" href="style.css?v=4">
+  <link rel="stylesheet" href="style.css?v=5">
 </head>
 <body>
   <main class="app-shell">
@@ -39,11 +39,14 @@
         <input id="radius-range" type="range" min="50" max="300" step="25" value="100">
         <span class="range-ends"><span>50 км</span><span>300 км</span></span>
       </label>
-      <label class="control-group range-control" for="cloud-range">
-        <span class="control-label">Порог низкой облачности <output id="cloud-value">30%</output></span>
-        <input id="cloud-range" type="range" min="10" max="60" step="5" value="30">
-        <span class="range-ends"><span>10%</span><span>60%</span></span>
-      </label>
+      <div class="control-group sky-control">
+        <span class="control-label">Какое солнце ищем?</span>
+        <div class="segmented" role="group" aria-label="Какое солнце ищем?">
+          <button type="button" class="segment" data-mode="clear" aria-pressed="false">Ясно</button>
+          <button type="button" class="segment is-active" data-mode="sunny" aria-pressed="true">Солнечно</button>
+          <button type="button" class="segment" data-mode="breaks" aria-pressed="false">Просветы</button>
+        </div>
+      </div>
       <label class="control-group range-control" for="minimum">
         <span class="control-label">Минимум солнца за день <output id="minimum-value">1 ч</output></span>
         <input id="minimum" type="range" min="0" max="5" step="1" value="1" aria-valuetext="1 ч">
@@ -67,10 +70,11 @@
           <p id="result-date" class="result-date"></p>
         </div>
         <div class="result-stat sun-stat">
-          <span class="eyebrow"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>Окно солнца</span>
+          <span class="eyebrow"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>Когда ждать солнце</span>
           <strong id="result-sun">—</strong>
           <span id="result-daylight" class="result-after"></span>
           <span id="result-after" class="result-after"></span>
+          <span id="result-precipitation" class="result-after"></span>
         </div>
         <div class="result-stat">
           <span class="eyebrow"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 16v-5l3-6h12l3 6v5H3Zm0-6h18M6 13h2m8 0h2M5 16v3m14-3v3"/></svg>В пути</span>
@@ -104,7 +108,7 @@
       <span data-key="cloudy"><i class="legend-dot gray"></i>Не проходят фильтры</span>
       <small>Чем крупнее точка, тем больше солнца обещает прогноз за день.</small>
     </aside>
-    <footer class="footer"><span>Прогноз: Open-Meteo</span><span>Данные © OpenStreetMap · <a href="https://www.geonames.org/">GeoNames</a> (<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>)</span><span id="grid-count">Сетка точек загружается</span></footer>
+    <footer class="footer"><span>ECMWF IFS · <a href="https://open-meteo.com/en/docs/ecmwf-api">Open-Meteo</a></span><span>Данные © OpenStreetMap · <a href="https://www.geonames.org/">GeoNames</a> (<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>)</span><span id="grid-count">Сетка точек загружается</span></footer>
     <div id="toast" class="toast" role="status"></div>
   </main>
   <dialog id="help" aria-labelledby="help-title">
@@ -116,8 +120,16 @@
         <p>Например, если вы в Гатчине и включите геолокацию, маршрут начнётся в Гатчине. Круг останется вокруг Петербурга. Новые точки вокруг вас не добавятся.</p>
       </section>
       <h3>Как настроить поиск</h3>
-      <p>Выберите сегодня, три дня или неделю. Время указано по Москве. Прошедшие интервалы исключаются. Чем ниже порог низкой облачности, тем строже отбор.</p>
-      <p>«Минимум солнца за день» складывает солнечные интервалы одного дня в пределах восхода и заката. Время в пути на этот фильтр не влияет.</p>
+      <p>Выберите сегодня, три дня или неделю. Время указано по Москве. Прошедшие интервалы исключаются.</p>
+      <h3>Какое солнце ищем?</h3>
+      <p>Используем прогноз ECMWF IFS с шагом сетки около 9 км. Open-Meteo рассчитывает по нему минуты прямого солнца за каждый час. Малое количество облаков само по себе не означает, что будет светить солнце.</p>
+      <p><strong>Ясно</strong> — от 45 минут солнца за час. Общая облачность до 20%, низкая до 10%.</p>
+      <p><strong>Солнечно</strong> — от 30 минут солнца за час. Общая облачность до 60%, низкая до 30%.</p>
+      <p><strong>Просветы</strong> — от 10 минут солнца за час при любой облачности. Попробуйте этот режим, если зимой подходящих мест мало.</p>
+      <p>Для облачности берём среднее в начале и конце часа. Низкая облачность включает туман и облака до 3 км, общая учитывает все высоты.</p>
+      <p>«Минимум солнца за день» суммирует только солнечные минуты подходящих часов, оставшиеся до заката. Дорога на фильтр не влияет.</p>
+      <p>Интервал 13:00–14:00 может содержать, например, 35 минут солнца. Когда именно выглянет солнце, неизвестно. Если вы приедете в середине часа, мы засчитаем половину этих минут. Это оценка.</p>
+      <p>Осадки указаны в миллиметрах за полные часы, в которые ожидается солнце. Если за сутки есть осадки, рядом показана и суточная сумма, включая ночь. Дождь или снег не исключают точку из поиска.</p>
       <h3>Как читать карту</h3>
       <p>Включите «Все точки», чтобы увидеть и те места в радиусе, которые не прошли отбор. Они отмечены серым. Чем крупнее цветная точка, тем больше солнца в прогнозе.</p>
       <p>Цвет показывает, сколько солнца вы застанете при выезде сейчас. Оранжевый — час и больше, жёлтый — от 6 минут до часа, красный — меньше 6 минут.</p>
@@ -130,6 +142,6 @@
   </dialog>
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="places.js"></script>
-  <script src="app.js?v=3"></script>
+  <script src="app.js?v=6"></script>
 </body>
 </html>

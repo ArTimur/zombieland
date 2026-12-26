@@ -130,3 +130,12 @@
   .result-card .result-status {order:1;margin:0;gap:9px;font-size:12px;font-weight:700;padding-left:4px;line-height:1.45}
   .status-dot {flex-shrink:0}
 }
+.sky-control .segment {padding-inline:3px}
+.sky-control .segment:first-child {flex:.72}
+@media(min-width:851px) and (max-width:1020px) {
+  .controls {grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media(max-width:390px) {
+  .sun-stat .eyebrow {font-size:11px;gap:3px}
+  .sun-stat svg {flex-shrink:0}
+}

@@ -1,8 +1,13 @@
 (() => {
   'use strict';
   const CITY = { lat: 59.9398, lon: 30.3146 };
-  const HOUR_FIELDS = ['cloud_cover', 'cloud_cover_low', 'sunshine_duration', 'is_day'];
-  const state = { start: { ...CITY }, useLocation: false, points: [], horizon: 'today', radius: 100, cloud: 30, weatherLoaded: false, lastUpdated: null, best: null, runId: 0, refreshId: 0 };
+  const modes = {
+    clear: { minutes: 45, cloud: 20, low: 10 },
+    sunny: { minutes: 30, cloud: 60, low: 30 },
+    breaks: { minutes: 10 }
+  };
+  const HOUR_FIELDS = ['cloud_cover', 'cloud_cover_low', 'sunshine_duration', 'precipitation'];
+  const state = { start: { ...CITY }, useLocation: false, points: [], horizon: 'today', radius: 100, mode: 'sunny', weatherLoaded: false, lastUpdated: null, best: null, runId: 0, refreshId: 0 };
   const $ = id => document.getElementById(id);
   const map = L.map('map', { zoomSnap: .25, zoomControl: false, preferCanvas: true }).setView([CITY.lat, CITY.lon], 7);
   L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -30,7 +35,7 @@
   function dayName(key) { const d = new Date(`${key}T12:00:00+03:00`); return new Intl.DateTimeFormat('ru-RU', { timeZone: 'Europe/Moscow', weekday: 'long', day: 'numeric', month: 'short' }).format(d); }
   function weatherUrl() {
     const lat = state.points.map(p => p.lat.toFixed(4)).join(','), lon = state.points.map(p => p.lon.toFixed(4)).join(',');
-    const params = new URLSearchParams({ latitude: lat, longitude: lon, daily: 'sunrise,sunset', hourly: HOUR_FIELDS.join(','), models: 'best_match', forecast_days: '7', timezone: 'Europe/Moscow' });
+    const params = new URLSearchParams({ latitude: lat, longitude: lon, daily: 'sunrise,sunset,precipitation_sum', hourly: HOUR_FIELDS.join(','), models: 'ecmwf_ifs', forecast_days: '7', timezone: 'Europe/Moscow' });
     return `https://api.open-meteo.com/v1/forecast?${params.toString().replaceAll('%2C', ',')}`;
   }
   async function fetchWeather() {
@@ -44,17 +49,26 @@
         const rise = parseMoscow(daily.sunrise[j]);
         const set = parseMoscow(daily.sunset[j]);
         if (!(rise < set)) throw new Error('Нет данных о световом дне');
-        return { date, rise, set, hours: [] };
+        return { date, rise, set, precipitation: daily.precipitation_sum?.[j], hours: [] };
       });
       h.time.forEach((time, j) => {
+        // Open-Meteo reports sunshine accumulated over the preceding hour.
+        const endOfHour = parseMoscow(time);
         const day = days.find(d => d.date === time.slice(0, 10));
-        const start = parseMoscow(time);
-        if (!day || start >= day.set || start + HOUR <= day.rise) return;
-        day.hours.push({
-          start: Math.max(start, day.rise), end: Math.min(start + HOUR, day.set),
-          low: h.cloud_cover_low[j], cloud: h.cloud_cover[j],
-          sunshine: h.sunshine_duration[j], day: h.is_day[j]
-        });
+        if (!day) return;
+        const start = Math.max(endOfHour - HOUR, day.rise);
+        const end = Math.min(endOfHour, day.set);
+        if (end <= start) return;
+        const seconds = h.sunshine_duration[j];
+        if (!Number.isFinite(seconds)) {
+          day.incomplete = true;
+          return;
+        }
+        // Clouds are snapshots. Approximate the hour with its two boundaries.
+        const mean = values => Number.isFinite(values[j-1]) && Number.isFinite(values[j])
+          ? (values[j-1] + values[j]) / 2 : null;
+        const sunlight = Math.min(end - start, Math.max(0, seconds * 1000));
+        day.hours.push({start, end, sunlight, precipitation: h.precipitation?.[j], low: mean(h.cloud_cover_low), cloud: mean(h.cloud_cover)});
       });
       return { ...state.points[i], days };
     });
@@ -66,20 +80,33 @@
     return state.points[0].days.map(d => d.date).filter(date => date >= today).slice(0, length);
   }
   function qualifies(hour) {
-    return hour.day === 1 && hour.low != null && hour.low <= state.cloud &&
-      ((hour.cloud != null && hour.cloud <= state.cloud + 15) || hour.sunshine >= 1800);
+    const mode = modes[state.mode];
+    if (hour.sunlight < mode.minutes * 60000) return false;
+    return mode.cloud === undefined || (hour.low !== null && hour.cloud !== null &&
+      hour.low <= mode.low && hour.cloud <= mode.cloud);
   }
   function duration(windows, from = 0) {
-    return windows.reduce((sum, w) => sum + Math.max(0, w.end - Math.max(w.start, from)), 0) / HOUR;
+    // Exact sunny minutes within an hour are unknown. Prorate only the overlapping part.
+    let ms = 0;
+    for (const window of windows) {
+      for (const hour of window.parts) {
+        const overlap = Math.max(0, hour.end - Math.max(from, window.start, hour.start));
+        ms += hour.sunlight * (overlap / (hour.end - hour.start));
+      }
+    }
+    return ms / HOUR;
   }
   function forecast(day, now) {
-    const sunny = day.hours.filter(qualifies);
     const windows = [];
-    for (const hour of sunny) {
-      if (hour.end <= now) continue;
+    for (const hour of day.hours) {
+      if (hour.end <= now || !qualifies(hour)) continue;
       const last = windows.at(-1);
-      if (last && last.end === hour.start) last.end = hour.end;
-      else windows.push({ start: Math.max(now, hour.start), end: hour.end });
+      if (last && last.end === hour.start) {
+        last.end = hour.end;
+        last.parts.push(hour);
+      } else {
+        windows.push({ start: Math.max(now, hour.start), end: hour.end, parts: [hour] });
+      }
     }
     return { ...day, windows };
   }
@@ -116,6 +143,16 @@
   const tripLabels = {success: 'Успеваете', warning: 'Впритык', late: 'Не успеваете'};
   function windowLabel(day) {
     return day.windows.map(w => `${formatTime(w.start)}–${formatTime(w.end)}`).join(', ');
+  }
+  const mm = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 });
+  function precipitationLabel(day) {
+    // Precipitation is accumulated per full forecast hour, not per sunny minute.
+    const amounts = day.windows.flatMap(w => w.parts.map(h => h.precipitation));
+    const total = amounts.reduce((sum, amount) => sum + amount, 0);
+    const hourly = !amounts.every(Number.isFinite) ? 'Осадки в эти часы неизвестны'
+      : total > 0 ? `В эти часы ${mm.format(total)} мм осадков` : 'В эти часы без осадков';
+    return Number.isFinite(day.precipitation) && day.precipitation > 0
+      ? `${hourly} · за сутки ${mm.format(day.precipitation)} мм` : hourly;
   }
   function daylight(day) {
     return `Восход ${formatTime(day.rise)} · Закат ${formatTime(day.set)} МСК`;
@@ -204,17 +241,20 @@
       drawMap(scored);
       $('point-count').textContent = inside.length;
       $('grid-count').textContent = `Солнце по прогнозу · ${pointsLayer.getLayers().length} из ${inside.length}`;
-      if (!state.best) renderEmpty(sunny.length > 0);
+      const incomplete = inside.some(p => p.days.some(d => dates.includes(d.date) && d.incomplete && d.set > now));
+      if (!state.best) renderEmpty(sunny.length > 0, incomplete);
+      if (incomplete) $('grid-count').textContent += ' · Прогноз неполный';
     } catch (error) { console.error(error); toast('Не удалось пересчитать прогноз. Попробуйте обновить данные.'); }
     finally { if (runId === state.runId) setLoading(false); }
   }
-  function renderEmpty(tooLate) {
+  function renderEmpty(tooLate, incomplete = false) {
     document.querySelector('.result-main').hidden = true;
     const status = $('result-status');
     status.className = 'result-status status-cloudy';
     status.lastElementChild.textContent = tooLate
       ? `Солнце есть, но по расчёту времени в пути вы не успеваете. Точки отмечены красным.`
-      : `В радиусе ${state.radius} км нет мест с солнцем от ${formatDuration(state.minimum)} за день.`;
+      : incomplete ? 'Прогноз неполный. Среди доступных данных подходящих мест нет.'
+      : `В радиусе ${state.radius} км нет мест с ${formatDuration(state.minimum)} солнца по выбранным условиям.`;
   }
   function evaluateTrip(item) {
     const arrival = Date.now() + item.route.hours * HOUR;
@@ -228,19 +268,25 @@
   function pointPopup(item) {
     const now = Date.now();
     const dates = selectedDates();
-    const rows = item.point.days.filter(day => day.set > now && dates.includes(day.date))
+    const days = item.point.days.filter(day => day.set > now && dates.includes(day.date));
+    const hasSun = days.some(day => day.hours.some(h => h.end > now && h.sunlight > 0));
+    const reason = days.some(day => day.incomplete) ? 'Прогноз неполный'
+      : hasSun ? 'Есть солнечные минуты, но они не проходят выбранные условия.'
+      : 'Прямого солнца в оставшиеся часы не ожидается.';
+    const rows = days
       .map(day => forecast(day, now)).filter(day => day.windows.length)
       .map(day => {
         const after = item.route && duration(day.windows, now + item.route.hours * HOUR);
         return `<div class="popup-row">${dayName(day.date)} · <b>${windowLabel(day)}</b>
-          <div>Солнце за день · ${formatDuration(duration(day.windows))}</div>
-          ${item.route ? `<div>${tripLabels[arrivalStatus(after)]} · после приезда ${formatDuration(after)}</div>` : ''}
+          <div>Солнца в эти часы ≈ ${formatDuration(duration(day.windows))}</div>
+          ${item.route ? `<div>${tripLabels[arrivalStatus(after)]} · после приезда ≈ ${formatDuration(after)}</div>` : ''}
+          <div>${precipitationLabel(day)}</div>
           <div class="popup-day">${daylight(day)}</div></div>`;
       }).join('');
     const trip = item.route ? `<div class="popup-day">${item.route.method === 'formula' ? 'Примерно ' : ''}${Math.round(item.route.distance)} км · ${formatDuration(item.route.hours)}</div>
       ${routeButton(item.point)}` : '';
     return `<div class="point-popup"><strong>${item.point.name}</strong>${trip}
-      <div class="popup-days">${rows || 'В выбранный период солнечных окон нет'}</div></div>`;
+      <div class="popup-days">${rows || reason}</div></div>`;
   }
   function drawMap(scored) {
     state.active = null;
@@ -345,12 +391,15 @@
     note.textContent = route.method === 'osrm' ? 'По дорогам · OSRM' : 'Оценка по формуле';
     $('result-sun').textContent = windowLabel(sun).replaceAll(', ', '\n');
     $('result-daylight').textContent = `↑ ${formatTime(sun.rise)}  ↓ ${formatTime(sun.set)} МСК`;
+    $('result-precipitation').textContent = precipitationLabel(sun);
     $('result-daylight').title = daylight(sun);
     $('result-daylight').setAttribute('aria-label', daylight(sun));
-    $('result-after').textContent = `Всего ${formatDuration(duration(sun.windows))}`;
+    $('result-after').textContent = `Солнца ≈ ${formatDuration(duration(sun.windows))}`;
     const status = $('result-status'), label = status.querySelector('span:last-child');
     status.className = `result-status status-${sun.status}`;
-    label.textContent = `Если выехать сейчас, застанете ${formatDuration(sun.afterArrival)} солнца`;
+    label.textContent = sun.status === 'late'
+      ? 'После приезда останется меньше 6 минут солнца'
+      : `Если выехать сейчас, застанете около ${formatDuration(sun.afterArrival)} солнца`;
 
   }
   async function updateLocation() {
@@ -424,8 +473,14 @@
   document.querySelectorAll('[data-horizon]').forEach(button => button.addEventListener('click', () => { document.querySelectorAll('[data-horizon]').forEach(b => b.classList.remove('is-active')); button.classList.add('is-active'); state.horizon = button.dataset.horizon; recalculate(true); }));
   $('radius-range').addEventListener('input', event => { state.radius = Number(event.target.value); $('radius-value').textContent = `${state.radius} км`; });
   $('radius-range').addEventListener('change', () => recalculate(true));
-  $('cloud-range').addEventListener('input', event => { state.cloud = Number(event.target.value); $('cloud-value').textContent = `${state.cloud}%`; });
-  $('cloud-range').addEventListener('change', () => recalculate(true));
+  document.querySelectorAll('[data-mode]').forEach(button => button.addEventListener('click', () => {
+    state.mode = button.dataset.mode;
+    document.querySelectorAll('[data-mode]').forEach(b => {
+      b.classList.toggle('is-active', b === button);
+      b.setAttribute('aria-pressed', String(b === button));
+    });
+    recalculate();
+  }));
   $('show-all').addEventListener('change', updateVisibility);
   $('minimum').addEventListener('input', event => {
     state.minimum = minimumOptions[event.target.value];
