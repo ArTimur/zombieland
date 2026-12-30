@@ -139,3 +139,9 @@
   .sun-stat .eyebrow {font-size:11px;gap:3px}
   .sun-stat svg {flex-shrink:0}
 }
+
+.legend-dot.possible, .forecast-pin .sun-marker.possible {background:#8651cb}
+.forecast-pin .sun-marker.possible {box-shadow:0 1px 5px #50258966}
+.forecast-pin .sun-marker.here:not(.cloudy) {box-shadow:0 0 0 4px #1474dd,0 0 0 6px #ffffffce}
+#city-hint {width:100%;padding:12px 18px;background:#f3edff;color:#62339f;border:0;text-align:left;font:inherit;font-weight:700;font-size:13px;line-height:1.45;cursor:pointer}
+#city-hint:hover {background:#eae0ff}

@@ -27,24 +27,34 @@
   function setLoading(on, text) { $('loading-text').textContent = text || 'Загружаем погоду и маршруты…'; loading.classList.toggle('is-hidden', !on); }
   function toast(message) { const el = $('toast'); el.textContent = message; el.classList.add('show'); clearTimeout(toast.timer); toast.timer = setTimeout(() => el.classList.remove('show'), 3200); }
   function haversine(a, b) { const rad = n => n * Math.PI / 180, dLat = rad(b.lat - a.lat), dLon = rad(b.lon - a.lon), x = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLon / 2) ** 2; return 6371 * 2 * Math.atan2(Math.sqrt(x), Math.sqrt(1 - x)); }
-  state.points = PLACES.map(([name, lat, lon]) => ({ name, lat, lon }));
+  const cityPoints = [
+    ['Петербург · Центр', CITY.lat, CITY.lon],
+    ['Петербург · Беговая', 59.9872, 30.2025],
+    ['Петербург · Гражданский проспект', 60.0352, 30.4182],
+    ['Петербург · Ладожская', 59.9322, 30.4394],
+    ['Петербург · Купчино', 59.8299, 30.3753],
+    ['Петербург · Автово', 59.8673, 30.2614],
+    ['Петербург · Васильевский остров', 59.9483, 30.2344]
+  ];
+  state.points = [...cityPoints, ...PLACES].map(([name, lat, lon]) => ({ name, lat, lon }));
+  const atStart = p => p.lat === state.start.lat && p.lon === state.start.lon;
   function localDateKey(date) { return new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Moscow', year: 'numeric', month: '2-digit', day: '2-digit' }).format(date); }
   const HOUR = 3600000;
   const parseMoscow = time => Date.parse(time + '+03:00');
   function formatTime(date) { return new Intl.DateTimeFormat('ru-RU', { timeZone: 'Europe/Moscow', hour: '2-digit', minute: '2-digit', hour12: false }).format(date); }
   function dayName(key) { const d = new Date(`${key}T12:00:00+03:00`); return new Intl.DateTimeFormat('ru-RU', { timeZone: 'Europe/Moscow', weekday: 'long', day: 'numeric', month: 'short' }).format(d); }
-  function weatherUrl() {
-    const lat = state.points.map(p => p.lat.toFixed(4)).join(','), lon = state.points.map(p => p.lon.toFixed(4)).join(',');
-    const params = new URLSearchParams({ latitude: lat, longitude: lon, daily: 'sunrise,sunset,precipitation_sum', hourly: HOUR_FIELDS.join(','), models: 'ecmwf_ifs', forecast_days: '7', timezone: 'Europe/Moscow' });
+  function weatherUrl(points, model) {
+    const lat = points.map(p => p.lat.toFixed(4)).join(','), lon = points.map(p => p.lon.toFixed(4)).join(',');
+    const params = new URLSearchParams({ latitude: lat, longitude: lon, daily: 'sunrise,sunset,precipitation_sum', hourly: HOUR_FIELDS.join(','), models: model, forecast_days: '7', timezone: 'Europe/Moscow' });
     return `https://api.open-meteo.com/v1/forecast?${params.toString().replaceAll('%2C', ',')}`;
   }
-  async function fetchWeather() {
-    const response = await fetch(weatherUrl(), { cache: 'no-store' });
+  async function loadModel(points, model) {
+    const response = await fetch(weatherUrl(points, model), { cache: 'no-store', signal: AbortSignal.timeout(20000) });
     if (!response.ok) throw new Error(`Open-Meteo вернул ${response.status}`);
     const json = await response.json();
     const rows = Array.isArray(json) ? json : [json];
-    if (rows.length !== state.points.length) throw new Error('Получен неполный прогноз для сетки точек');
-    state.points = rows.map(({ hourly: h, daily }, i) => {
+    if (rows.length !== points.length) throw new Error('Получен неполный прогноз для сетки точек');
+    return rows.map(({ hourly: h, daily }, i) => {
       const days = daily.time.map((date, j) => {
         const rise = parseMoscow(daily.sunrise[j]);
         const set = parseMoscow(daily.sunset[j]);
@@ -70,9 +80,51 @@
         const sunlight = Math.min(end - start, Math.max(0, seconds * 1000));
         day.hours.push({start, end, sunlight, precipitation: h.precipitation?.[j], low: mean(h.cloud_cover_low), cloud: mean(h.cloud_cover)});
       });
-      return { ...state.points[i], days };
+      return { ...points[i], days };
     });
+  }
+  async function fetchWeather() {
+    const points = await loadModel(state.points, 'ecmwf_ifs');
+    for (const p of points) p.iconDays = null;
+    state.points = points;
+    state.iconRequest = null;
     state.weatherLoaded = true;
+  }
+  async function cityForecast() {
+    if (!state.iconRequest) {
+      const nearby = state.points.filter(p => haversine(CITY, p) <= 25);
+      state.iconRequest = loadModel(nearby, 'icon_global').then(rows => {
+        rows.forEach((row, i) => { nearby[i].iconDays = row.days; });
+        return true;
+      }).catch(error => { console.warn('ICON недоступна', error); return false; });
+    }
+    return state.iconRequest;
+  }
+  function possibleBreaks(point, dates, now) {
+    if (state.mode !== 'breaks') return [];
+    const hints = [];
+    for (const date of dates) {
+      const iconDay = point.iconDays?.find(d => d.date === date);
+      if (iconDay) {
+        const day = forecast(iconDay, now);
+        if (duration(day.windows) >= state.minimum) {
+          hints.push({ ...day, source: 'ICON' });
+          continue;
+        }
+      }
+      const day = point.days.find(d => d.date === date);
+      if (!day || day.set <= now) continue;
+      const windows = [];
+      for (const h of day.hours) {
+        if (h.end <= now || h.cloud == null || h.low == null || h.cloud > 80 || h.low > 60) continue;
+        const last = windows.at(-1);
+        if (last?.end === h.start) last.end = h.end;
+        else windows.push({ start: Math.max(h.start, now), end: h.end });
+      }
+      const span = windows.reduce((sum,w) => sum + w.end - w.start, 0);
+      if (span >= state.minimum * HOUR) hints.push({ ...day, windows, source: 'Облачность ECMWF' });
+    }
+    return hints;
   }
   function selectedDates() {
     const today = localDateKey(new Date());
@@ -206,6 +258,10 @@
     const runId = ++state.runId;
     if (showSpinner) setLoading(true, 'Пересчитываем солнечные окна…');
     try {
+      const breaks = state.mode === 'breaks';
+      const hasIcon = breaks && await cityForecast();
+      if (runId !== state.runId) return;
+      $('model-name').textContent = hasIcon ? 'ECMWF IFS + ICON (СПб)' : breaks ? 'ECMWF IFS · ICON недоступна' : 'ECMWF IFS';
       const dates = selectedDates(), inside = state.points.filter(p => haversine(CITY, p) <= state.radius);
       const now = Date.now();
       const scored = inside.map(point => ({
@@ -213,7 +269,7 @@
           .map(d => forecast(d, now)).filter(d => duration(d.windows) >= state.minimum)
       }));
       const sunny = scored.filter(item => item.days.length).map(item => item.point);
-      const routed = await routeTop(sunny, runId);
+      const routed = await routeTop(sunny.filter(p => !atStart(p)), runId);
       if (runId !== state.runId) return;
       for (const {point, route} of routed) {
         if (route.method !== 'osrm') continue;
@@ -223,9 +279,10 @@
         roads.set(key, entry);
       }
       for (const item of scored) {
-        item.sun = { status: 'cloudy' };
+        item.hints = item.days.length ? [] : possibleBreaks(item.point, dates, now);
+        item.sun = { status: item.hints.length ? 'possible' : 'cloudy' };
         if (!item.days.length) continue;
-        item.route = roads.get(routeKey(item.point))?.route || formulaRoute(item.point);
+        item.route = atStart(item.point) ? {hours: 0, distance: 0, method: 'here'} : roads.get(routeKey(item.point))?.route || formulaRoute(item.point);
         evaluateTrip(item);
       }
       let candidates = scored.filter(x => ['success', 'warning'].includes(x.sun.status));
@@ -238,20 +295,35 @@
       }
       candidates.sort((a, b) => a.route.hours - b.route.hours);
       state.best = candidates[0] || null;
+      state.hints = scored.filter(x => x.hints.length);
       drawMap(scored);
+      updateCenterHint();
       $('point-count').textContent = inside.length;
-      $('grid-count').textContent = `Солнце по прогнозу · ${pointsLayer.getLayers().length} из ${inside.length}`;
+      $('grid-count').textContent = `Солнце по ECMWF · ${sunny.length} из ${inside.length}${state.hints.length ? ' · Возможны просветы — ' + state.hints.length : ''}`;
       const incomplete = inside.some(p => p.days.some(d => dates.includes(d.date) && d.incomplete && d.set > now));
       if (!state.best) renderEmpty(sunny.length > 0, incomplete);
       if (incomplete) $('grid-count').textContent += ' · Прогноз неполный';
     } catch (error) { console.error(error); toast('Не удалось пересчитать прогноз. Попробуйте обновить данные.'); }
     finally { if (runId === state.runId) setLoading(false); }
   }
+  function updateCenterHint() {
+    const center = state.hints.find(x => x.point === state.points[0]);
+    const button = $('city-hint');
+    button.hidden = !center;
+    if (!center) return;
+    const hint = center.hints[0];
+    button.textContent = `Центр Петербурга · возможны просветы · ${dayName(hint.date)} · ${windowLabel(hint)} (${hint.source}) ↗`;
+    button.onclick = () => {
+      map.setView(center.marker.getLatLng(), Math.max(map.getZoom(), 11));
+      center.marker.openPopup();
+    };
+  }
   function renderEmpty(tooLate, incomplete = false) {
     document.querySelector('.result-main').hidden = true;
     const status = $('result-status');
     status.className = 'result-status status-cloudy';
-    status.lastElementChild.textContent = tooLate
+    status.lastElementChild.textContent = state.hints?.length ? 'Фиолетовые точки показывают возможные просветы. Прямого солнца может не быть.'
+      : tooLate
       ? `Солнце есть, но по расчёту времени в пути вы не успеваете. Точки отмечены красным.`
       : incomplete ? 'Прогноз неполный. Среди доступных данных подходящих мест нет.'
       : `В радиусе ${state.radius} км нет мест с ${formatDuration(state.minimum)} солнца по выбранным условиям.`;
@@ -269,6 +341,13 @@
     const now = Date.now();
     const dates = selectedDates();
     const days = item.point.days.filter(day => day.set > now && dates.includes(day.date));
+    if (item.hints?.length) {
+      const hints = possibleBreaks(item.point, dates, now);
+      return `<div class="point-popup"><strong>${item.point.name}</strong>
+        <div class="popup-day">Возможны просветы · прогноз неуверенный</div>
+        <div class="popup-days">${hints.map(d => `<div class="popup-row">${dayName(d.date)} · <b>${windowLabel(d)}</b>
+          <div>${d.source === 'ICON' ? 'ICON · около ' + formatDuration(duration(d.windows)) + ' прямого солнца. По ECMWF меньше выбранного минимума.' : 'ECMWF · возможны разрывы в облаках. Прямого солнца может не быть.'}</div></div>`).join('') || 'Интервал закончился'}</div></div>`;
+    }
     const hasSun = days.some(day => day.hours.some(h => h.end > now && h.sunlight > 0));
     const reason = days.some(day => day.incomplete) ? 'Прогноз неполный'
       : hasSun ? 'Есть солнечные минуты, но они не проходят выбранные условия.'
@@ -283,7 +362,7 @@
           <div>${precipitationLabel(day)}</div>
           <div class="popup-day">${daylight(day)}</div></div>`;
       }).join('');
-    const trip = item.route ? `<div class="popup-day">${item.route.method === 'formula' ? 'Примерно ' : ''}${Math.round(item.route.distance)} км · ${formatDuration(item.route.hours)}</div>
+    const trip = item.route?.method === 'here' ? '<div class=popup-day>Точка старта · ехать не нужно</div>' : item.route ? `<div class="popup-day">${item.route.method === 'formula' ? 'Примерно ' : ''}${Math.round(item.route.distance)} км · ${formatDuration(item.route.hours)}</div>
       ${routeButton(item.point)}` : '';
     return `<div class="point-popup"><strong>${item.point.name}</strong>${trip}
       <div class="popup-days">${rows || reason}</div></div>`;
@@ -295,14 +374,18 @@
     excludedLayer.clearLayers();
     routeLayer.clearLayers();
     radiusLayer.setRadius(state.radius * 1000);
+    startMarker.unbindPopup().bindPopup('Точка старта');
     for (const item of scored) {
+      const here = atStart(item.point);
+      const possible = item.sun.status === 'possible';
       const excluded = item.sun.status === 'cloudy';
-      const size = excluded ? 8 : markerDiameter(duration(item.sun.windows));
+      if (here) startMarker.bindPopup(() => pointPopup(item), {maxHeight: 225});
+      const size = excluded ? 8 : possible ? 13 : markerDiameter(duration(item.sun.windows));
       const marker = L.marker([item.point.lat, item.point.lon], {
-        icon: icon(`sun-marker ${item.sun.status}${item === state.best ? ' best' : ''}`, size),
-        title: item.point.name, keyboard: true, zIndexOffset: excluded ? -1000 : 0
+        icon: icon(`sun-marker ${item.sun.status}${here ? ' here' : ''}${item === state.best ? ' best' : ''}`, size),
+        title: item.point.name, keyboard: true, zIndexOffset: here && !excluded ? 900 : excluded ? -1000 : 0
       }).bindPopup(() => pointPopup(item), {maxHeight: 225});
-      if (!excluded) {
+      if (!excluded && !possible) {
         marker.on('popupopen', () => showRoute(item));
         marker.on('popupclose', () => {
           if (state.active === item) showRoute(state.best);
@@ -321,7 +404,7 @@
     clearTimeout(state.roadTimer);
     const previous = state.active;
     if (previous) {
-      previous.marker.unbindTooltip().setZIndexOffset(0);
+      previous.marker.unbindTooltip().setZIndexOffset(atStart(previous.point) ? 900 : 0);
       previous.marker.getElement()?.firstElementChild.classList.remove('best');
     }
     state.active = item;
@@ -336,6 +419,7 @@
       item.marker.bindTooltip(item.point.name, { permanent: true, direction: 'top', offset: [0,-18], className: 'best-label' });
     }
     renderResult(item);
+    if (item.route.method === 'here') return;
     const key = routeKey(item.point);
     const cached = roads.get(key);
     const direct = [[state.start.lat, state.start.lon], [item.point.lat, item.point.lon]];
@@ -388,7 +472,11 @@
     $('trip-distance').textContent = `${route.method === 'formula' ? '≈ ' : ''}${Math.round(route.distance)} км`;
     const note = $('routing-note');
     note.classList.toggle('formula', route.method === 'formula');
-    note.textContent = route.method === 'osrm' ? 'По дорогам · OSRM' : 'Оценка по формуле';
+    if (route.method === 'here') {
+      $('result-trip').textContent = 'На месте';
+      $('trip-distance').textContent = '';
+    }
+    note.textContent = route.method === 'here' ? 'Точка старта' : route.method === 'osrm' ? 'По дорогам · OSRM' : 'Оценка по формуле';
     $('result-sun').textContent = windowLabel(sun).replaceAll(', ', '\n');
     $('result-daylight').textContent = `↑ ${formatTime(sun.rise)}  ↓ ${formatTime(sun.set)} МСК`;
     $('result-precipitation').textContent = precipitationLabel(sun);
@@ -397,7 +485,7 @@
     $('result-after').textContent = `Солнца ≈ ${formatDuration(duration(sun.windows))}`;
     const status = $('result-status'), label = status.querySelector('span:last-child');
     status.className = `result-status status-${sun.status}`;
-    label.textContent = sun.status === 'late'
+    label.textContent = route.method === 'here' ? `На старте ожидается около ${formatDuration(sun.afterArrival)} солнца` : sun.status === 'late'
       ? 'После приезда останется меньше 6 минут солнца'
       : `Если выехать сейчас, застанете около ${formatDuration(sun.afterArrival)} солнца`;
 
@@ -457,6 +545,16 @@
     });
     for (const marker of pointsLayer.getLayers()) {
       const item = marker.forecastItem;
+      if (item.hints.length) {
+        const hints = possibleBreaks(item.point, selectedDates(), now);
+        if (hints.length !== item.hints.length || hints[0]?.source !== item.hints[0].source) return recalculate(false);
+        if (marker.isPopupOpen()) marker.setPopupContent(() => pointPopup(item));
+        if (item.point === state.points[0]) {
+          item.hints = hints;
+          updateCenterHint();
+        }
+        continue;
+      }
       const day = forecast(item.sun, now);
       const afterArrival = duration(day.windows, now + item.route.hours * HOUR);
       if (duration(day.windows) < state.minimum || arrivalStatus(afterArrival) !== item.sun.status) return recalculate(false);
